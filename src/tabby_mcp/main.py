@@ -3,12 +3,9 @@ import asyncio
 import logging
 import sys
 
+import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.server.sse import SseServerTransport
-from starlette.applications import Starlette
-from starlette.responses import Response
-from starlette.routing import Route, Mount
 
 from .client import TabbyClient
 
@@ -25,10 +22,21 @@ server = Server("tabby-mcp")
 @server.list_tools()
 async def handle_list_tools():
     return [
-        {
-            "name": "search_codebase",
-            "description": "Search the codebase using Tabby's search engine. Returns relevant code snippets.",
-            "inputSchema": {
+        types.Tool(
+            name="semantic_search_code",
+            description="Perform a semantic (meaning-based) search across the codebase. Returns relevant code snippets.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query (natural language description of what you are looking for)."},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.Tool(
+            name="search_codebase",
+            description="Search the codebase using Tabby's search engine. Returns relevant code snippets.",
+            inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "The search query (regex or text)"},
@@ -36,28 +44,59 @@ async def handle_list_tools():
                 },
                 "required": ["query"],
             },
-        },
-        {
-            "name": "list_repositories",
-            "description": "List all repositories indexed in Tabby.",
-            "inputSchema": {
-                 "type": "object",
-                 "properties": {},
-            }
-        },
-        {
-            "name": "check_health",
-            "description": "Check connection to Tabby server.",
-            "inputSchema": {
-                 "type": "object",
-                 "properties": {},
-            }
-        }
+        ),
+        types.Tool(
+            name="answer_question",
+            description="Ask a question about the codebase. Uses Tabby's RAG engine to provide an explanation and relevant code snippets.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question to ask about the code."},
+                },
+                "required": ["question"],
+            },
+        ),
+        types.Tool(
+            name="search_documents",
+            description="Search linked documents (Issue, Pull Request, Web, etc.) indexed in Tabby.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query for documents."},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.Tool(
+            name="get_indexing_status",
+            description="Get the current indexing status and progress of repositories in Tabby.",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+            },
+        )
     ]
 
 @server.call_tool()
 async def handle_call_tool(name: str, arguments: dict):
-    if name == "search_codebase":
+    if name == "semantic_search_code":
+        query = arguments.get("query")
+        results = await client.semantic_search_code(query)
+        
+        if results and "error" in results[0]:
+            return {"content": [{"type": "text", "text": f"Error: {results[0]['error']}"}]}
+        
+        text_content = ""
+        for res in results:
+            text_content += f"--- {res['file_path']} ---\n{res['content']}\n\n"
+            
+        return {
+            "content": [
+                {"type": "text", "text": text_content if text_content else "No semantic matches found."}
+            ]
+        }
+
+    elif name == "search_codebase":
         query = arguments.get("query")
         repository_id = arguments.get("repository_id")
         
@@ -77,21 +116,55 @@ async def handle_call_tool(name: str, arguments: dict):
             ]
         }
     
-    elif name == "list_repositories":
-        repos = await client.list_repositories()
-        text = "Indexed Repositories:\n"
-        for repo in repos:
-            text += f"- {repo['name']} (ID: {repo['id']}, Kind: {repo['kind']})\n"
-        return {"content": [{"type": "text", "text": text if repos else "No repositories found."}]}
+    elif name == "answer_question":
+        question = arguments.get("question")
+        result = await client.answer(question)
+        
+        if "error" in result:
+            return {"content": [{"type": "text", "text": f"Error: {result['error']}"}]}
+        
+        answer_text = result.get("answer", "No answer provided.")
+        sources_text = "\n\nSources:\n"
+        for s in result.get("sources", []):
+            if s["type"] == "code":
+                sources_text += f"- [Code] {s['path']}\n"
+            else:
+                sources_text += f"- [Doc] {s['title']} ({s['link']})\n"
+                
+        return {"content": [{"type": "text", "text": f"{answer_text}{sources_text if result.get('sources') else ''}"}]}
 
-    elif name == "check_health":
-        health = await client.health()
-        return {"content": [{"type": "text", "text": f"Tabby Health: {health}"}]}
+    elif name == "search_documents":
+        query = arguments.get("query")
+        results = await client.search_documents(query)
+        
+        if results and "error" in results[0]:
+            return {"content": [{"type": "text", "text": f"Error: {results[0]['error']}"}]}
+        
+        text_content = ""
+        for res in results:
+            text_content += f"--- {res['title']} ---\nURL: {res['link']}\n{res['content'][:500]}...\n\n"
+            
+        return {
+            "content": [
+                {"type": "text", "text": text_content if text_content else "No documentation found."}
+            ]
+        }
+
+    elif name == "get_indexing_status":
+        stats = await client.get_ingestion_status()
+        if stats and "error" in stats[0]:
+            return {"content": [{"type": "text", "text": f"Error: {stats[0]['error']}"}]}
+        
+        text = "Ingestion Status:\n"
+        for s in stats:
+            text += f"- Source: {s['source']}\n  Total: {s['total']}, Pending: {s['pending']}, Failed: {s['failed']}\n"
+        
+        return {"content": [{"type": "text", "text": text if stats else "No ingestion stats available."}]}
 
     else:
         raise ValueError(f"Unknown tool: {name}")
 
-async def run_stdio():
+async def main():
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,
@@ -99,36 +172,8 @@ async def run_stdio():
             server.create_initialization_options()
         )
 
-def main():
-    parser = argparse.ArgumentParser(description="Tabby MCP Server")
-    parser.add_argument("--transport", choices=["stdio", "sse"], default="stdio", help="Transport mode")
-    parser.add_argument("--port", type=int, default=8000, help="Port for SSE transport")
-    
-    args = parser.parse_args()
-    
-    if args.transport == "stdio":
-        asyncio.run(run_stdio())
-    else:
-        # SSE transport using Starlette
-        sse = SseServerTransport("/messages/")
-
-        async def handle_sse(request):
-            async with sse.connect_sse(
-                request.scope, request.receive, request._send
-            ) as streams:
-                await server.run(
-                    streams[0], streams[1], server.create_initialization_options()
-                )
-            return Response()
-
-        app = Starlette(
-            routes=[
-                Route("/sse", endpoint=handle_sse),
-                Mount("/messages/", app=sse.handle_post_message),
-            ]
-        )
-        import uvicorn
-        uvicorn.run(app, host="0.0.0.0", port=args.port)
+if __name__ == "__main__":
+    asyncio.run(main())
 
 if __name__ == "__main__":
     main()

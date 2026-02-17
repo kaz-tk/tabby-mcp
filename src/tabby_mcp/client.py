@@ -115,10 +115,268 @@ class TabbyClient:
                     results.append({
                         "file_path": file.get("path"),
                         "content": content,
-                        "score": 1.0, # Grep doesn't have semantic score
+                        "score": 1.0,
                     })
                 return results
                 
         except Exception as e:
             logger.error(f"Search failed: {e}")
+            return [{"error": str(e)}]
+
+    async def get_ingestion_status(self) -> List[Dict[str, Any]]:
+        """Get indexing progress and status."""
+        query = """
+        query {
+            ingestionStatus {
+                source
+                pending
+                failed
+                total
+            }
+        }
+        """
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/graphql",
+                    json={"query": query},
+                    headers=self.headers
+                )
+                response.raise_for_status()
+                data = response.json()
+                return data.get("data", {}).get("ingestionStatus", [])
+        except Exception as e:
+            logger.error(f"Failed to get ingestion status: {e}")
+            return [{"error": str(e)}]
+
+    async def answer(self, question: str) -> Dict[str, Any]:
+        """
+        Ask a question about the codebase using Tabby's Answer engine (RAG).
+        Returns the answer and the sources used.
+        """
+        mutation = """
+        mutation Answer($input: CreateThreadAndRunInput!) {
+            createThreadAndRun(input: $input) {
+                threadId
+                messages {
+                    node {
+                        id
+                        content
+                        role
+                        attachments {
+                            code {
+                                codes {
+                                    filepath
+                                    content
+                                }
+                            }
+                            doc {
+                                doc {
+                                    title
+                                    link
+                                    content
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        """
+        variables = {
+            "input": {
+                "thread": {
+                    "userMessage": {
+                        "content": question
+                    }
+                }
+            }
+        }
+        
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/graphql",
+                    json={"query": mutation, "variables": variables},
+                    headers=self.headers
+                )
+                response.raise_for_status()
+                data = response.json()
+                
+                if "errors" in data:
+                    return {"error": data["errors"][0].get("message")}
+                
+                run_data = data.get("data", {}).get("createThreadAndRun", {})
+                messages = run_data.get("messages", [])
+                
+                # Try to extract the assistant's message and sources
+                final_answer = ""
+                sources = []
+                
+                for msg_edge in messages:
+                    msg = msg_edge.get("node", {})
+                    if msg.get("role") == "ASSISTANT":
+                        final_answer = msg.get("content", "")
+                        attachments = msg.get("attachments", {})
+                        if attachments:
+                            # Code sources
+                            if attachments.get("code"):
+                                for code_hit in attachments["code"].get("codes", []):
+                                    sources.append({
+                                        "type": "code",
+                                        "path": code_hit.get("filepath"),
+                                        "content": code_hit.get("content")
+                                    })
+                            # Doc sources
+                            if attachments.get("doc"):
+                                for doc_hit in attachments["doc"].get("doc", []):
+                                    sources.append({
+                                        "type": "doc",
+                                        "title": doc_hit.get("title"),
+                                        "link": doc_hit.get("link")
+                                    })
+                
+                return {
+                    "answer": final_answer,
+                    "sources": sources,
+                    "thread_id": run_data.get("threadId")
+                }
+                
+        except Exception as e:
+            logger.error(f"Answer failed: {e}")
+            return {"error": str(e)}
+
+    async def search_documents(self, query: str) -> List[Dict[str, Any]]:
+        """
+        Search documents (Issue, Pull, Web, etc.) using Tabby's retrieval engine via a thread run.
+        """
+        # We can use createThreadAndRun with docQuery to trigger doc retrieval
+        mutation = """
+        mutation SearchDocs($input: CreateThreadAndRunInput!) {
+            createThreadAndRun(input: $input) {
+                messages {
+                    node {
+                        attachments {
+                            doc {
+                                doc {
+                                    title
+                                    link
+                                    content
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        """
+        variables = {
+            "input": {
+                "thread": {
+                    "userMessage": {
+                        "content": f"Search for: {query}"
+                    }
+                },
+                "options": {
+                    "docQuery": {
+                        "content": query,
+                        "searchPublic": True
+                    }
+                }
+            }
+        }
+        
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/graphql",
+                    json={"query": mutation, "variables": variables},
+                    headers=self.headers
+                )
+                response.raise_for_status()
+                data = response.json()
+                
+                if "errors" in data:
+                    return [{"error": data["errors"][0].get("message")}]
+                
+                messages = data.get("data", {}).get("createThreadAndRun", {}).get("messages", [])
+                results = []
+                for msg_edge in messages:
+                    attachments = msg_edge.get("node", {}).get("attachments", {})
+                    if attachments and attachments.get("doc"):
+                        for doc_hit in attachments["doc"].get("doc", []):
+                            results.append({
+                                "title": doc_hit.get("title"),
+                                "link": doc_hit.get("link"),
+                                "content": doc_hit.get("content")
+                            })
+                return results
+        except Exception as e:
+            logger.error(f"Doc search failed: {e}")
+            return [{"error": str(e)}]
+
+    async def semantic_search_code(self, query: str) -> List[Dict[str, Any]]:
+        """
+        Search code using Tabby's semantic (embedding-based) retrieval engine.
+        Returns code snippets without LLM generation.
+        """
+        mutation = """
+        mutation SemanticSearch($input: CreateThreadAndRunInput!) {
+            createThreadAndRun(input: $input) {
+                messages {
+                    node {
+                        attachments {
+                            code {
+                                codes {
+                                    filepath
+                                    content
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        """
+        variables = {
+            "input": {
+                "thread": {
+                    "userMessage": {
+                        "content": f"Retrieve code related to: {query}"
+                    }
+                },
+                "options": {
+                    "codeQuery": {
+                        "content": query
+                    }
+                }
+            }
+        }
+        
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/graphql",
+                    json={"query": mutation, "variables": variables},
+                    headers=self.headers
+                )
+                response.raise_for_status()
+                data = response.json()
+                
+                if "errors" in data:
+                    return [{"error": data["errors"][0].get("message")}]
+                
+                messages = data.get("data", {}).get("createThreadAndRun", {}).get("messages", [])
+                results = []
+                for msg_edge in messages:
+                    attachments = msg_edge.get("node", {}).get("attachments", {})
+                    if attachments and attachments.get("code"):
+                        for code_hit in attachments["code"].get("codes", []):
+                            results.append({
+                                "file_path": code_hit.get("filepath"),
+                                "content": code_hit.get("content")
+                            })
+                return results
+        except Exception as e:
+            logger.error(f"Semantic search failed: {e}")
             return [{"error": str(e)}]

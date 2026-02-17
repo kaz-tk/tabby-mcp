@@ -7,9 +7,6 @@ name = "tabby-mcp"
 version = "0.1.0"
 dependencies = [
     "mcp",
-    "fastapi",
-    "uvicorn",
-    "sse-starlette",
     "httpx",
 ]
 

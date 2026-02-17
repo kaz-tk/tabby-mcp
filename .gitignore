@@ -1,0 +1,4 @@
+*.gguf
+*.pyc
+**/*.pyc
+__pycache__

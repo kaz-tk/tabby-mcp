@@ -1,0 +1,9 @@
+services:
+  tabby:
+    image: tabbyml/tabby:0.12.0
+    command: serve --model StarCoder-1B --device cpu
+    volumes:
+      - ./data:/data
+    ports:
+      - "8080:8080"
+    restart: always
