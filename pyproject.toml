@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tabby-mcp"
+version = "0.1.0"
+dependencies = [
+    "mcp",
+    "fastapi",
+    "uvicorn",
+    "sse-starlette",
+    "httpx",
+]
+
+[project.scripts]
+tabby-mcp = "tabby_mcp.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tabby_mcp"]

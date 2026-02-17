@@ -1,0 +1,6 @@
+[submodule "ref/pochi"]
+	path = ref/pochi
+	url = https://github.com/TabbyML/pochi.git
+[submodule "ref/tabby"]
+	path = ref/tabby
+	url = https://github.com/TabbyML/tabby.git
